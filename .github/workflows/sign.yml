@@ -23,8 +23,10 @@
 # since the list was last signed, the version is not lower than the one before it, the version
 # file's images come from the image repositories the app's previous version used (Files alone may
 # add the container that serves its drive, built by this organization), and each is what a tag of
-# its own part of the version resolves to NOW: a version names one part per container, joined by
-# `-`. Those are read from this repository, which the
+# its own container's release resolves to NOW. A version file names each container's release, or,
+# written before they did, names one part per container in its version, joined by `-`; one that
+# names its containers' is served as its first container's release and the first seven hex digits
+# of its sha256. Those are read from this repository, which the
 # publishing machine cannot write, and from the registries; the pull request's description is not
 # consulted. A new app's repository is checked by eye at its first merge (README).
 name: sign
@@ -89,6 +91,9 @@ jobs:
           printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MCowBQYDK2VwAyEAsSq+bTDotJ11lijo61ODb2NM5/oQJD9ZoRbq8Q9JnBs=' '-----END PUBLIC KEY-----' > "$prior"
           sha() { printf 'sha256:%s' "$(sha256sum < "$1" | cut -d' ' -f1)"; }
           repos() { jq -r '.containers[].image | sub("@.*"; "")' "$1"; }
+          # releases <file>: each container's release, one a line: the file's own where it names
+          # them, else the parts of its version.
+          releases() { jq -r 'if .containers[0].version then .containers[].version else (.version | split("-"))[] end' "$1"; }
           # upstream <repo> <digest> <version>: the digest is what a tag of THIS version (the
           # version or a leading v, either with a -variant) resolves to now. Any other release's
           # tag would let an old image pass as the new version.
@@ -133,13 +138,25 @@ jobs:
               old=$(jq -r --arg a "$app" '.apps[] | select(.name == $a and .available) | "\(.version)\t\(.identity)"' "$before")
               [ "$old" != "$ver"$'\t'"$id" ] || continue # signed before, as it is
               echo "$list: $app $ver is new"
+              # A file that names its containers' releases is served as the first one's and its
+              # hash's first seven hex digits: the name says the version a person is told.
+              if [ -z "$(jq -r '.version // empty' "$f")" ]; then
+                [ "$ver" = "$(releases "$f" | head -1).$(sha256sum < "$f" | cut -c1-7)" ] ||
+                  refuse "$f names its containers' releases and is not served as the first one's and its hash's"
+              fi
               if [ -n "$old" ]; then
                 was=${old%%$'\t'*}
-                [ "$(printf '%s\n%s\n' "$was" "$ver" | sort -V | tail -1)" = "$ver" ] || refuse "$app goes down, $was -> $ver"
-                # An app pulls from where it pulled before. The one addition allowed: Files gains
-                # the container that serves its drive, from the image this organization builds.
+                # Down is compared on the releases, container by container in their order and on
+                # their first three numbers: the name of a file that names them ends in a hash,
+                # which does not sort, and a fourth number was a change made by hand.
+                a=$(releases "catalog/$app/$was.json" | cut -d. -f1-3 | paste -sd-) b=$(releases "$f" | cut -d. -f1-3 | paste -sd-)
+                [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | tail -1)" = "$b" ] || refuse "$app goes down, $was -> $ver"
+                # An app pulls from where it pulled before. The two additions allowed: Files gains
+                # the container that serves its drive, from the image this organization builds, and
+                # Home Assistant the Matter Server its own app runs, from that project's repository.
                 [ "$(repos "catalog/$app/$was.json")" = "$(repos "$f")" ] ||
                   { [ "$app" = files ] && [ "$(repos "$f")" = "$(repos "catalog/$app/$was.json")"$'\n'"ghcr.io/briardhq/catalog/samba" ]; } ||
+                  { [ "$app" = home-assistant ] && [ "$(repos "$f")" = "$(repos "catalog/$app/$was.json")"$'\n'"ghcr.io/matter-js/matterjs-server" ]; } ||
                   refuse "$app $ver pulls from $(repos "$f" | tr '\n' ' ')where $was pulled from $(repos "catalog/$app/$was.json" | tr '\n' ' ')"
               fi
               # A version names one part per container, in their order, joined by `-`
@@ -148,7 +165,7 @@ jobs:
               # either repository, and a fourth number is a change made by hand under the same
               # upstreams (2.1.0-4.25.1.1 runs Files 2.1.0 differently), whose image is that
               # release's, never another's.
-              IFS=- read -ra parts <<< "$ver"
+              mapfile -t parts < <(releases "$f")
               [ "${#parts[@]}" = "$(jq '.containers | length' "$f")" ] || refuse "$app $ver does not name one part per container"
               i=0
               while IFS= read -r img; do
